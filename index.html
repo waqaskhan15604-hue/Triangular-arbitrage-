@@ -1,0 +1,386 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ArbScope Ultra PRO</title>
+<style>
+:root{color-scheme:dark;--bg:#080e1b;--panel:#121e34;--line:#293b59;--muted:#91a4c2;--green:#20d994;--gold:#ffc400}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#edf4ff;font:14px Arial}
+header{padding:22px 16px;background:#111e35;border-bottom:1px solid var(--line)}
+h1{margin:0;color:var(--gold);font-size:24px}
+header p,.note,small{color:var(--muted)}
+main{max-width:1250px;margin:auto;padding:15px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+.stat,.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px}
+.stat strong{display:block;font-size:22px;margin-top:8px}
+.green{color:var(--green)}
+.controls{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+label{display:block;color:var(--muted);font-size:12px;margin-bottom:6px}
+input,select{width:100%;padding:12px;background:#0a1427;color:white;border:1px solid var(--line);border-radius:8px}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:15px}
+button{padding:12px 17px;border:0;border-radius:8px;background:var(--gold);font-weight:bold;cursor:pointer}
+button.secondary{background:#263954;color:white}
+button.stop{background:#a83246;color:white}
+button:disabled{opacity:.4}
+#message{margin-top:14px;padding:13px;background:#0a162b;border-radius:8px;color:var(--muted);line-height:1.6}
+h2{font-size:18px;color:var(--gold)}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:950px}
+th,td{text-align:left;padding:11px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--muted);font-size:11px}
+td{font-size:12px}
+.profit{color:var(--green);font-weight:bold}
+.route{color:#b9d2ff;font-weight:bold}
+.note{font-size:12px;line-height:1.7}
+.progress{height:6px;background:#25334c;border-radius:10px;margin-top:12px;overflow:hidden}
+#bar{height:100%;width:0;background:var(--green)}
+@media(max-width:650px){.grid{grid-template-columns:repeat(2,1fr)}.controls{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+
+<header>
+<h1>ARB SCOPE ULTRA PRO</h1>
+<p>BINANCE SPOT • TRIANGULAR ARBITRAGE • REAL ORDER BOOK</p>
+</header>
+
+<main>
+<div class="grid">
+<div class="stat"><small>Profitable Trades</small><strong class="green" id="found">0</strong></div>
+<div class="stat"><small>Markets Scanned</small><strong id="markets">0</strong></div>
+<div class="stat"><small>Valid Cycles</small><strong id="cycles">0</strong></div>
+<div class="stat"><small>Books Checked</small><strong id="checked">0</strong></div>
+<div class="stat"><small>Best Net Profit</small><strong class="green" id="best">$0.0000</strong></div>
+<div class="stat"><small>Last Scan</small><strong id="last">--</strong></div>
+</div>
+
+<div class="panel">
+<h2>Scanner Settings</h2>
+<div class="controls">
+<div><label>Capital (USDT)</label><input id="capital" type="number" value="100" min="5"></div>
+<div><label>Trading Fee Per Trade (%)</label><input id="fee" type="number" value="0.10" min="0" max="0.99" step="0.01"></div>
+<div><label>Minimum Net Profit (%)</label><input id="minimum" type="number" value="0.05" min="0" step="0.01"></div>
+<div><label>Refresh Seconds</label><input id="refresh" type="number" value="10" min="5" max="300"></div>
+<div><label>Maximum Candidate Routes</label><input id="maxChecks" type="number" value="150" min="10" max="500"></div>
+<div><label>Order Book Levels</label><select id="depth"><option value="100">100</option><option value="500">500</option></select></div>
+</div>
+
+<div class="actions">
+<button id="start">START SCANNER</button>
+<button id="stop" class="stop" disabled>STOP</button>
+<button id="scan" class="secondary">SCAN NOW</button>
+<button id="clear" class="secondary">CLEAR</button>
+</div>
+
+<div id="message">Ready. Press START SCANNER.</div>
+<div class="progress"><div id="bar"></div></div>
+</div>
+
+<div class="panel" style="margin-top:14px">
+<h2>Profitable Opportunities</h2>
+<div class="tablewrap">
+<table>
+<thead><tr>
+<th>#</th><th>Route</th><th>Capital</th><th>Gross Profit</th><th>Trading Fees</th><th>Net Profit</th><th>Net Return</th><th>Slippage</th>
+</tr></thead>
+<tbody id="results"><tr><td colspan="8">No scan yet.</td></tr></tbody>
+</table>
+</div>
+</div>
+
+<div class="panel" style="margin-top:14px">
+<h2>Activity</h2>
+<div id="activity" class="note">Waiting for scanner...</div>
+</div>
+
+<p class="note">Scanner only. No automatic orders are placed. Opportunities are estimates using public Binance order books and configured trading fees. Real execution may differ. No profitable opportunity is guaranteed.</p>
+</main>
+
+<script>
+'use strict';
+const API='https://api.binance.com';
+let running=false,busy=false,timer=null,generation=0;
+const $=id=>document.getElementById(id);
+const fmt=(n,d=4)=>Number.isFinite(n)?n.toFixed(d):'--';
+const money=n=>'$'+fmt(n);
+
+function config(){
+ const c=+$('capital').value;
+ const f=+$('fee').value/100;
+ const min=+$('minimum').value/100;
+ const refresh=+$('refresh').value;
+ const max=+$('maxChecks').value;
+ const depth=+$('depth').value;
+ if(!(c>=5&&f>=0&&f<0.01&&min>=0&&refresh>=5&&refresh<=300&&max>=10&&max<=500))throw Error('Invalid scanner settings.');
+ return{c,f,min,refresh,max,depth};
+}
+
+async function getJSON(url){
+ const controller=new AbortController();
+ const timeout=setTimeout(()=>controller.abort(),12000);
+ try{
+  const r=await fetch(url,{cache:'no-store',signal:controller.signal});
+  if(!r.ok)throw Error('Binance HTTP '+r.status);
+  return await r.json();
+ }finally{clearTimeout(timeout);}
+}
+
+function marketsFrom(info,tickers){
+ const tm=new Map(tickers.map(t=>[t.symbol,t]));
+ const map=new Map();
+ for(const s of info.symbols){
+  if(s.status!=='TRADING'||!s.isSpotTradingAllowed)continue;
+  const t=tm.get(s.symbol);
+  if(!t)continue;
+  const bid=+t.bidPrice,ask=+t.askPrice;
+  if(!(bid>0&&ask>0))continue;
+  const filters=Object.fromEntries((s.filters||[]).map(f=>[f.filterType,f]));
+  const lot=filters.LOT_SIZE||filters.MARKET_LOT_SIZE||{};
+  const no=filters.NOTIONAL||filters.MIN_NOTIONAL||{};
+  map.set(s.symbol,{
+   symbol:s.symbol,base:s.baseAsset,quote:s.quoteAsset,bid,ask,
+   step:+lot.stepSize||0,minQty:+lot.minQty||0,
+   minNotional:+no.minNotional||0
+  });
+ }
+ return map;
+}
+
+function makeGraph(markets){
+ const g=new Map();
+ function add(a,e){if(!g.has(a))g.set(a,[]);g.get(a).push(e);}
+ for(const m of markets.values()){
+  add(m.base,{from:m.base,to:m.quote,rate:m.bid,side:'SELL',m});
+  add(m.quote,{from:m.quote,to:m.base,rate:1/m.ask,side:'BUY',m});
+ }
+ return g;
+}
+
+function cyclesOf(g){
+ const out=[],seen=new Set(),start='USDT';
+ for(const e1 of g.get(start)||[]){
+  const b=e1.to;
+  if(b===start)continue;
+  for(const e2 of g.get(b)||[]){
+   const c=e2.to;
+   if(c===start||c===b)continue;
+   for(const e3 of g.get(c)||[]){
+    if(e3.to!==start)continue;
+    const symbols=[e1.m.symbol,e2.m.symbol,e3.m.symbol];
+    if(new Set(symbols).size!==3)continue;
+    const key=symbols.join('|');
+    if(seen.has(key))continue;
+    seen.add(key);
+    out.push({assets:[start,b,c,start],edges:[e1,e2,e3],gross:e1.rate*e2.rate*e3.rate});
+   }
+  }
+ }
+ return out;
+}
+
+function floorStep(q,s){
+ if(!s)return q;
+ return Math.floor((q+s*1e-10)/s)*s;
+}
+
+function execute(e,input,book,fee){
+ const m=e.m,levels=e.side==='SELL'?book.bids:book.asks;
+ if(!levels?.length)return null;
+ let output=0,ideal=0;
+ if(e.side==='SELL'){
+  const qty=floorStep(input,m.step);
+  if(qty<m.minQty)return null;
+  let left=qty,quote=0;
+  for(const [p0,q0] of levels){
+   const p=+p0,q=+q0;
+   if(!(p>0&&q>0))continue;
+   const take=Math.min(left,q);
+   quote+=take*p;left-=take;
+   if(left<=1e-12)break;
+  }
+  if(left>Math.max(1e-10,qty*1e-8))return null;
+  if(quote<m.minNotional)return null;
+  output=quote;ideal=qty*m.bid;
+ }else{
+  let left=input,bought=0;
+  for(const [p0,q0] of levels){
+   const p=+p0,q=+q0;
+   if(!(p>0&&q>0))continue;
+   const take=Math.min(left/p,q);
+   bought+=take;left-=take*p;
+   if(left<=1e-10)break;
+  }
+  if(left>Math.max(1e-8,input*1e-8))return null;
+  const qty=floorStep(bought,m.step);
+  if(qty<m.minQty)return null;
+  let remain=qty,cost=0;
+  for(const [p0,q0] of levels){
+   const take=Math.min(remain,+q0);
+   cost+=take*(+p0);remain-=take;
+   if(remain<=1e-12)break;
+  }
+  if(remain>1e-10||cost>input*(1+1e-9)||cost<m.minNotional)return null;
+  output=qty;ideal=input/m.ask;
+ }
+ return{after:output*(1-fee),gross:output,slip:Math.max(0,1-output/ideal)};
+}
+
+function simulate(c,books,cfg){
+ let amount=cfg.c,gross=cfg.c,slippage=0;
+ for(const e of c.edges){
+  const book=books.get(e.m.symbol);
+  if(!book)return null;
+  const a=execute(e,amount,book,cfg.f);
+  const b=execute(e,gross,book,0);
+  if(!a||!b)return null;
+  amount=a.after;
+  gross=b.gross;
+  slippage+=a.slip;
+ }
+ const net=amount-cfg.c;
+ return{
+  route:c.assets.join(' → '),capital:cfg.c,
+  grossProfit:gross-cfg.c,
+  fees:gross-amount,
+  net,percent:net/cfg.c*100,
+  slippage:slippage*100
+ };
+}
+
+async function pool(items,limit,worker){
+ let i=0;
+ const out=new Array(items.length);
+ await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{
+  while(i<items.length){
+   const n=i++;
+   try{out[n]=await worker(items[n]);}catch(e){out[n]=null;}
+  }
+ }));
+ return out;
+}
+
+function render(results){
+ if(!results.length){
+  $('results').innerHTML='<tr><td colspan="8">No verified profitable routes found.</td></tr>';
+  return;
+ }
+ $('results').innerHTML=results.map((r,i)=>`
+ <tr>
+ <td>${i+1}</td>
+ <td class="route">${escapeHTML(r.route)}</td>
+ <td>${money(r.capital)}</td>
+ <td>${money(r.grossProfit)}</td>
+ <td>${money(r.fees)}</td>
+ <td class="profit">+${money(r.net)}</td>
+ <td class="profit">${fmt(r.percent,3)}%</td>
+ <td>${fmt(r.slippage,3)}%</td>
+ </tr>`).join('');
+}
+
+function escapeHTML(s){
+ return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function scan(){
+ if(busy)return;
+ busy=true;
+ const gen=generation;
+ $('scan').disabled=true;
+ $('bar').style.width='5%';
+ try{
+  const cfg=config();
+  $('message').textContent='Loading Binance markets...';
+  const [info,tickers]=await Promise.all([
+   getJSON(API+'/api/v3/exchangeInfo'),
+   getJSON(API+'/api/v3/ticker/bookTicker')
+  ]);
+  if(gen!==generation)return;
+  const markets=marketsFrom(info,tickers);
+  $('markets').textContent=markets.size;
+  const cycles=cyclesOf(makeGraph(markets));
+  $('cycles').textContent=cycles.length;
+  $('found').textContent='0';
+  $('best').textContent='$0.0000';
+  if(!cycles.length){render([]);return;}
+  const candidates=cycles.filter(c=>
+   c.gross*Math.pow(1-cfg.f,3)>1+cfg.min
+  ).sort((a,b)=>b.gross-a.gross).slice(0,cfg.max);
+  if(!candidates.length){
+   render([]);
+   $('message').textContent='Cycles found: '+cycles.length+'. None passed the preliminary fee-adjusted filter.';
+   $('last').textContent=new Date().toLocaleTimeString();
+   $('bar').style.width='100%';
+   return;
+  }
+  const symbols=[...new Set(candidates.flatMap(c=>c.edges.map(e=>e.m.symbol)))];
+  $('message').textContent='Loading '+symbols.length+' unique order books...';
+  let done=0;
+  const data=await pool(symbols,4,async symbol=>{
+   const book=await getJSON(API+'/api/v3/depth?symbol='+encodeURIComponent(symbol)+'&limit='+cfg.depth);
+   done++;
+   $('bar').style.width=(10+65*done/symbols.length)+'%';
+   return[symbol,book];
+  });
+  if(gen!==generation)return;
+  const books=new Map(data.filter(x=>x&&x[1]?.bids&&x[1]?.asks));
+  $('checked').textContent=books.size;
+  const results=[];
+  for(const c of candidates){
+   const r=simulate(c,books,cfg);
+   if(r&&r.net>0&&r.percent>=cfg.min)results.push(r);
+  }
+  results.sort((a,b)=>b.net-a.net);
+  if(gen!==generation)return;
+  $('found').textContent=results.length;
+  $('best').textContent=results.length?money(results[0].net):'$0.0000';
+  render(results);
+  $('last').textContent=new Date().toLocaleTimeString();
+  $('activity').textContent='Cycles: '+cycles.length+' | Candidates: '+candidates.length+' | Order books: '+books.size+' | Verified profits: '+results.length;
+  $('message').textContent='Scan complete. '+results.length+' genuinely positive simulated route(s).';
+  $('bar').style.width='100%';
+ }catch(e){
+  if(gen===generation)$('message').textContent='ERROR: '+e.message+'. Check API access and rate limits.';
+ }finally{
+  if(gen===generation){busy=false;$('scan').disabled=false;}
+ }
+}
+
+function start(){
+ if(running)return;
+ try{config();}catch(e){$('message').textContent=e.message;return;}
+ running=true;
+ $('start').disabled=true;
+ $('stop').disabled=false;
+ scan();
+ timer=setInterval(()=>{if(running)scan();},+$('refresh').value*1000);
+}
+
+function stop(){
+ running=false;
+ clearInterval(timer);timer=null;
+ $('start').disabled=false;
+ $('stop').disabled=true;
+ $('message').textContent='Scanner stopped.';
+}
+
+function clear(){
+ generation++;
+ $('found').textContent='0';
+ $('best').textContent='$0.0000';
+ $('checked').textContent='0';
+ $('results').innerHTML='<tr><td colspan="8">Cleared.</td></tr>';
+ $('bar').style.width='0%';
+ $('activity').textContent='Waiting...';
+ $('message').textContent='Results cleared.';
+}
+
+$('start').onclick=start;
+$('stop').onclick=stop;
+$('scan').onclick=scan;
+$('clear').onclick=clear;
+</script>
+</body>
+</html>
