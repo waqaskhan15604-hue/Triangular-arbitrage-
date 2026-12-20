@@ -1,0 +1,650 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ArbScope Ultra Diagnostic</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#080e19;color:#eef4ff;font:14px Arial}
+header{padding:18px;background:#101b2e;border-bottom:1px solid #293950}
+h1{margin:0;font-size:23px}
+header p,.muted{color:#9aabc4}
+main{max-width:1450px;margin:auto;padding:15px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.card{background:#111d30;border:1px solid #293950;border-radius:10px;padding:14px}
+.card small{color:#9aabc4}
+.card strong{display:block;font-size:20px;margin-top:8px;overflow-wrap:anywhere}
+.controls{display:flex;gap:12px;flex-wrap:wrap;align-items:end;margin:20px 0}
+label{display:block;color:#9aabc4;font-size:12px;margin-bottom:6px}
+input{width:125px;padding:11px;background:#091323;color:white;border:1px solid #293950;border-radius:7px}
+button{padding:12px 18px;border:0;border-radius:7px;background:#2875e8;color:white;font-weight:bold}
+button:disabled{opacity:.5}
+.status{color:#9aabc4;line-height:1.7;margin:12px 0}
+h2{font-size:17px;margin:24px 0 10px}
+.tablewrap{overflow-x:auto;border:1px solid #293950;border-radius:10px}
+table{border-collapse:collapse;width:100%;min-width:900px;background:#111d30}
+th,td{padding:11px;text-align:left;border-bottom:1px solid #293950;white-space:nowrap}
+th{background:#0c1728;color:#9aabc4;font-size:12px}
+.good{color:#23dda0;font-weight:bold}
+.bad{color:#ff7185}
+.note{font-size:12px;line-height:1.7;color:#9aabc4;margin-top:18px}
+@media(max-width:650px){
+ .grid{grid-template-columns:repeat(2,1fr)}
+ main{padding:9px}
+}
+</style>
+</head>
+<body>
+<header>
+<h1>◈ ArbScope Ultra</h1>
+<p>Binance Spot Triangular Arbitrage Scanner</p>
+</header>
+
+<main>
+<div class="grid">
+ <div class="card"><small>All routes</small><strong id="total">0</strong></div>
+ <div class="card"><small>Gross profitable</small><strong id="grossCount">0</strong></div>
+ <div class="card"><small>Positive after fees (top)</small><strong id="potential">0</strong></div>
+ <div class="card"><small>Positive after depth</small><strong id="profitable">0</strong></div>
+ <div class="card"><small>Best gross return</small><strong id="bestGross">—</strong></div>
+ <div class="card"><small>Best after fees</small><strong id="bestFee">—</strong></div>
+ <div class="card"><small>Best after depth</small><strong id="bestDepth">—</strong></div>
+ <div class="card"><small>Depth-tested routes</small><strong id="tested">0</strong></div>
+</div>
+
+<div class="controls">
+ <div>
+  <label>Capital (USDT)</label>
+  <input id="capital" type="number" min="1" value="100">
+ </div>
+ <div>
+  <label>Fee per trade (%)</label>
+  <input id="fee" type="number" min="0" max="2" step=".01" value=".10">
+ </div>
+ <div>
+  <label>Minimum net profit (%)</label>
+  <input id="minimum" type="number" step=".01" value="0">
+ </div>
+ <button id="scan">SCAN NOW</button>
+</div>
+
+<div class="status" id="status">Connecting to Binance...</div>
+
+<h2>Profitable opportunities</h2>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th>Route</th>
+<th>Final USDT</th>
+<th>Net profit</th>
+<th>Return</th>
+<th>Estimated fees</th>
+<th>Depth effect</th>
+</tr>
+</thead>
+<tbody id="rows">
+<tr><td colspan="6">Waiting for scan...</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Diagnostic — best 20 routes by gross return</h2>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th>Route</th>
+<th>Gross top</th>
+<th>Net top</th>
+<th>Gross %</th>
+<th>Net %</th>
+<th>Net after depth</th>
+<th>Diagnosis</th>
+</tr>
+</thead>
+<tbody id="diagnostics">
+<tr><td colspan="7">Waiting for scan...</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Depth and rejection statistics</h2>
+<div class="tablewrap">
+<table>
+<thead><tr><th>Result / reason</th><th>Count</th></tr></thead>
+<tbody id="reasons">
+<tr><td colspan="2">Waiting for scan...</td></tr>
+</tbody>
+</table>
+</div>
+
+<p class="note">
+Uses public Binance Spot market data. The fee is deducted from the
+received asset on each of the three legs. Depth checks are estimates
+based on order-book snapshots and exchange quantity filters.
+The main opportunities table shows only positive estimated net returns.
+This scanner does not execute trades. Prices can change before execution,
+and three separate orders are not atomic.
+</p>
+</main>
+
+<script>
+"use strict";
+
+const API="https://api.binance.com";
+const $=id=>document.getElementById(id);
+let busy=false;
+
+async function get(path){
+ const response=await fetch(API+path,{cache:"no-store"});
+ if(!response.ok)throw Error("Binance HTTP "+response.status);
+ return response.json();
+}
+
+function makeGraph(symbols){
+ const graph=new Map();
+
+ function addEdge(from,to,symbol){
+  if(!graph.has(from))graph.set(from,[]);
+  graph.get(from).push({from,to,s:symbol});
+ }
+
+ for(const s of symbols){
+  if(s.status!=="TRADING"||s.isSpotTradingAllowed===false)continue;
+  addEdge(s.baseAsset,s.quoteAsset,s);
+  addEdge(s.quoteAsset,s.baseAsset,s);
+ }
+
+ const routes=[];
+ for(const first of graph.get("USDT")||[]){
+  const a=first.to;
+  if(a==="USDT")continue;
+
+  for(const second of graph.get(a)||[]){
+   const b=second.to;
+   if(b==="USDT"||b===a)continue;
+
+   for(const third of graph.get(b)||[]){
+    if(third.to==="USDT"&&
+       first.s.symbol!==second.s.symbol&&
+       first.s.symbol!==third.s.symbol&&
+       second.s.symbol!==third.s.symbol){
+     routes.push([first,second,third]);
+    }
+   }
+  }
+ }
+ return routes;
+}
+
+function topRoute(route,start,tickers,fee){
+ let amount=start;
+
+ for(const leg of route){
+  const ticker=tickers[leg.s.symbol];
+  if(!ticker)return null;
+
+  const buying=leg.from===leg.s.quoteAsset;
+  const price=Number(buying?ticker.askPrice:ticker.bidPrice);
+
+  if(!(price>0))return null;
+
+  amount=buying?amount/price:amount*price;
+
+  // Commission is deducted from the asset received.
+  amount*=1-fee;
+ }
+ return amount;
+}
+
+function getRules(symbol){
+ const filters={};
+ for(const f of symbol.filters||[]){
+  filters[f.filterType]=f;
+ }
+
+ const market=filters.MARKET_LOT_SIZE;
+ const lot=filters.LOT_SIZE;
+
+ const marketStep=market?Number(market.stepSize):0;
+ const useMarket=market&&marketStep>0;
+ const chosen=useMarket?market:lot;
+
+ let minNotional=0;
+ const notional=filters.NOTIONAL;
+ const minFilter=filters.MIN_NOTIONAL;
+
+ if(notional){
+  if(notional.applyMinToMarket!==false){
+   minNotional=Number(notional.minNotional)||0;
+  }
+ }else if(minFilter){
+  if(minFilter.applyToMarket!==false){
+   minNotional=Number(minFilter.minNotional)||0;
+  }
+ }
+
+ return {
+  step:chosen?Number(chosen.stepSize):0,
+  stepText:chosen?chosen.stepSize:"0",
+  min:chosen?Number(chosen.minQty):0,
+  max:chosen?Number(chosen.maxQty):Infinity,
+  minNotional
+ };
+}
+
+function decimalPlaces(value){
+ const str=String(value).toLowerCase();
+ if(str.includes("e")){
+  const parts=str.split("e");
+  const decimals=(parts[0].split(".")[1]||"").length;
+  return Math.max(0,decimals-Number(parts[1]));
+ }
+ return (str.split(".")[1]||"").length;
+}
+
+function floorStep(quantity,step,stepText){
+ if(!(step>0))return quantity;
+
+ const precision=Math.min(15,decimalPlaces(stepText));
+ const result=Math.floor(quantity/step+1e-10)*step;
+ return Number(result.toFixed(precision));
+}
+
+function simulate(amount,leg,book,fee){
+ const symbol=leg.s;
+ const buying=leg.from===symbol.quoteAsset;
+ const selling=leg.from===symbol.baseAsset;
+
+ if(!buying&&!selling){
+  return {ok:false,reason:"Invalid route"};
+ }
+
+ const levels=buying?book.asks:book.bids;
+ const rules=getRules(symbol);
+
+ let quantity=0;
+
+ if(buying){
+  let budget=amount;
+
+  for(const level of levels){
+   const price=Number(level[0]);
+   const available=Number(level[1]);
+
+   if(!(price>0&&available>0))continue;
+
+   const take=Math.min(available,budget/price);
+   quantity+=take;
+   budget-=take*price;
+
+   if(budget<=1e-10)break;
+  }
+ }else{
+  quantity=amount;
+ }
+
+ quantity=floorStep(quantity,rules.step,rules.stepText);
+
+ if(!(quantity>0)){
+  return {ok:false,reason:"Quantity rounds to zero"};
+ }
+ if(quantity<rules.min){
+  return {ok:false,reason:"Minimum quantity"};
+ }
+ if(quantity>rules.max){
+  return {ok:false,reason:"Maximum quantity"};
+ }
+
+ let remaining=quantity;
+ let baseFilled=0;
+ let quoteFilled=0;
+
+ for(const level of levels){
+  const price=Number(level[0]);
+  const available=Number(level[1]);
+
+  if(!(price>0&&available>0))continue;
+
+  const take=Math.min(remaining,available);
+
+  baseFilled+=take;
+  quoteFilled+=take*price;
+  remaining-=take;
+
+  if(remaining<=1e-10)break;
+ }
+
+ if(remaining>Math.max(1e-9,quantity*1e-8)){
+  return {ok:false,reason:"Insufficient order-book depth"};
+ }
+
+ if(quoteFilled+1e-9<rules.minNotional){
+  return {ok:false,reason:"Minimum notional"};
+ }
+
+ const received=buying?baseFilled:quoteFilled;
+
+ // Commission deducted in the received asset.
+ return {
+  ok:true,
+  value:received*(1-fee)
+ };
+}
+
+async function getBook(symbol,cache){
+ if(!cache.has(symbol)){
+  const promise=get(
+   "/api/v3/depth?symbol="+encodeURIComponent(symbol)+"&limit=100"
+  ).catch(()=>null);
+
+  cache.set(symbol,promise);
+ }
+ return cache.get(symbol);
+}
+
+async function mapLimit(items,limit,fn){
+ const output=new Array(items.length);
+ let next=0;
+
+ async function worker(){
+  while(true){
+   const index=next++;
+   if(index>=items.length)return;
+   output[index]=await fn(items[index],index);
+  }
+ }
+
+ await Promise.all(
+  Array.from({length:Math.min(limit,items.length)},worker)
+ );
+ return output;
+}
+
+function routeName(route){
+ return ["USDT",route[0].to,route[1].to,"USDT"].join(" → ");
+}
+
+function fmt(number,digits=8){
+ return Number(number).toLocaleString("en-US",{
+  maximumFractionDigits:digits
+ });
+}
+
+function safe(value){
+ return String(value).replace(/[&<>"']/g,char=>({
+  "&":"&amp;",
+  "<":"&lt;",
+  ">":"&gt;",
+  '"':"&quot;",
+  "'":"&#39;"
+ }[char]));
+}
+
+async function checkRoute(route,start,fee,cache){
+ let net=start;
+ let gross=start;
+
+ for(const leg of route){
+  const book=await getBook(leg.s.symbol,cache);
+
+  if(!book){
+   return {ok:false,reason:"Order-book API failure"};
+  }
+
+  // Net path: fee deducted at each individual leg.
+  const netResult=simulate(net,leg,book,fee);
+
+  if(!netResult.ok)return netResult;
+
+  // Gross path: same book, but no trading commission.
+  const grossResult=simulate(gross,leg,book,0);
+
+  if(!grossResult.ok){
+   return grossResult;
+  }
+
+  net=netResult.value;
+  gross=grossResult.value;
+ }
+
+ return {
+  ok:true,
+  net,
+  gross
+ };
+}
+
+function setTableMessage(id,columns,message){
+ $(id).innerHTML=
+  `<tr><td colspan="${columns}">${safe(message)}</td></tr>`;
+}
+
+async function scan(){
+ if(busy)return;
+
+ busy=true;
+ $("scan").disabled=true;
+ $("status").textContent="Loading Binance markets and live prices...";
+
+ try{
+  const start=Number($("capital").value);
+  const feePct=Number($("fee").value);
+  const minPct=Number($("minimum").value);
+
+  if(!(start>0)||!(feePct>=0&&feePct<=2)||
+     !Number.isFinite(minPct)||minPct<0){
+   throw Error("Check capital, fee and minimum profit.");
+  }
+
+  const fee=feePct/100;
+
+  const [exchangeInfo,quotes]=await Promise.all([
+   get("/api/v3/exchangeInfo"),
+   get("/api/v3/ticker/bookTicker")
+  ]);
+
+  const tickers={};
+  for(const quote of quotes){
+   tickers[quote.symbol]=quote;
+  }
+
+  const routes=makeGraph(exchangeInfo.symbols);
+  $("total").textContent=routes.length.toLocaleString();
+
+  const results=[];
+  const reasonCounts={};
+
+  for(const route of routes){
+   const gross=topRoute(route,start,tickers,0);
+   const net=topRoute(route,start,tickers,fee);
+
+   if(gross===null||net===null){
+    reasonCounts["Missing ticker or invalid price"]=
+     (reasonCounts["Missing ticker or invalid price"]||0)+1;
+    continue;
+   }
+
+   results.push({
+    route,
+    gross,
+    net,
+    grossPct:(gross/start-1)*100,
+    netPct:(net/start-1)*100
+   });
+  }
+
+  const grossWinners=results.filter(x=>x.gross>start);
+  const feeWinners=results.filter(x=>x.net>start);
+
+  $("grossCount").textContent=grossWinners.length;
+  $("potential").textContent=feeWinners.length;
+
+  const bestGross=[...results].sort((a,b)=>b.gross-a.gross)[0];
+  const bestFee=[...results].sort((a,b)=>b.net-a.net)[0];
+
+  $("bestGross").textContent=bestGross?
+   fmt(bestGross.grossPct,4)+"%":"—";
+
+  $("bestFee").textContent=bestFee?
+   fmt(bestFee.netPct,4)+"%":"—";
+
+  // Initially show the best 20 routes using top-of-book prices.
+  const diagnostic=[...results]
+   .sort((a,b)=>b.gross-a.gross)
+   .slice(0,20);
+
+  $("diagnostics").innerHTML=diagnostic.map(x=>{
+   const diagnosis=x.net>start?
+    "Positive after fees":
+    x.gross>start?
+    "Fees eliminate top profit":
+    "No gross profit";
+
+   return `<tr>
+    <td>${safe(routeName(x.route))}</td>
+    <td>${fmt(x.gross)}</td>
+    <td>${fmt(x.net)}</td>
+    <td class="${x.grossPct>0?"good":"bad"}">${fmt(x.grossPct,4)}%</td>
+    <td class="${x.netPct>0?"good":"bad"}">${fmt(x.netPct,4)}%</td>
+    <td>Pending</td>
+    <td>${diagnosis}</td>
+   </tr>`;
+  }).join("")||'<tr><td colspan="7">No valid routes found.</td></tr>';
+
+  // IMPORTANT: test every gross-positive route, not just fee-positive routes.
+  $("status").textContent=
+   "Checking order-book depth for "+grossWinners.length+
+   " gross-positive routes, including routes eliminated by fees...";
+
+  const cache=new Map();
+
+  const checked=await mapLimit(
+   grossWinners,
+   3,
+   async x=>{
+    const depth=await checkRoute(x.route,start,fee,cache);
+    return {
+     ...x,
+     topNet:x.net,
+     ...depth
+    };
+   }
+  );
+
+  $("tested").textContent=checked.length;
+
+  const depthFailures=checked.filter(x=>!x.ok);
+  const depthPassed=checked.filter(x=>x.ok);
+
+  for(const x of depthFailures){
+   const reason=x.reason||"Unknown depth rejection";
+   reasonCounts[reason]=(reasonCounts[reason]||0)+1;
+  }
+
+  const depthFeeLosers=depthPassed.filter(x=>x.net<=start);
+  if(depthFeeLosers.length){
+   reasonCounts["Fees eliminate profit after depth"]=
+    depthFeeLosers.length;
+  }
+
+  const winners=depthPassed.filter(x=>
+   x.net>start&&
+   (x.net-start+1e-10)>=start*minPct/100
+  ).sort((a,b)=>b.net-a.net);
+
+  $("profitable").textContent=winners.length;
+
+  $("bestDepth").textContent=depthPassed.length?
+   fmt((Math.max(...depthPassed.map(x=>x.net))/start-1)*100,4)+"%":
+   "—";
+
+  // Update diagnostic rows with actual depth results.
+  const checkedByRoute=new Map(
+   checked.map(x=>[routeName(x.route),x])
+  );
+
+  $("diagnostics").innerHTML=diagnostic.map(x=>{
+   const result=checkedByRoute.get(routeName(x.route));
+
+   let depthText="Not depth-tested";
+   let diagnosis=x.net>start?
+    "Positive at top of book":
+    "Fees eliminate top profit";
+
+   if(result){
+    if(!result.ok){
+     depthText="Rejected";
+     diagnosis=result.reason;
+    }else{
+     depthText=fmt(result.net)+" USDT";
+     diagnosis=result.net>start?
+      "Positive after depth":
+      "Fees eliminate profit after depth";
+    }
+   }
+
+   return `<tr>
+    <td>${safe(routeName(x.route))}</td>
+    <td>${fmt(x.gross)}</td>
+    <td>${fmt(x.net)}</td>
+    <td class="${x.grossPct>0?"good":"bad"}">${fmt(x.grossPct,4)}%</td>
+    <td class="${x.netPct>0?"good":"bad"}">${fmt(x.netPct,4)}%</td>
+    <td>${depthText}</td>
+    <td>${safe(diagnosis)}</td>
+   </tr>`;
+  }).join("")||'<tr><td colspan="7">No routes.</td></tr>';
+
+  $("rows").innerHTML=winners.length?winners.map(x=>{
+   const profit=x.net-start;
+   const feeCost=x.gross-x.net;
+   const depthEffect=x.net-x.topNet;
+
+   return `<tr>
+    <td>${safe(routeName(x.route))}</td>
+    <td>${fmt(x.net)}</td>
+    <td class="good">+${fmt(profit)} USDT</td>
+    <td class="good">+${fmt(profit/start*100,4)}%</td>
+    <td>${fmt(feeCost)} USDT</td>
+    <td>${fmt(depthEffect)} USDT</td>
+   </tr>`;
+  }).join(""):'<tr><td colspan="6">No profitable opportunities passed fees and depth checks.</td></tr>';
+
+  const summary=[
+   ["Gross-positive routes",grossWinners.length],
+   ["Positive after top-of-book fees",feeWinners.length],
+   ["Routes depth-tested",checked.length],
+   ["Depth calculation failures",depthFailures.length],
+   ["Depth passed but fees eliminated profit",depthFeeLosers.length],
+   ["Final profitable opportunities",winners.length],
+   ...Object.entries(reasonCounts)
+  ];
+
+  $("reasons").innerHTML=summary.map(([reason,count])=>
+   `<tr><td>${safe(reason)}</td><td>${count}</td></tr>`
+  ).join("");
+
+  $("status").textContent=
+   "Completed "+new Date().toLocaleTimeString()+
+   " | "+routes.length+" total routes"+
+   " | "+grossWinners.length+" gross-positive"+
+   " | "+checked.length+" depth-tested"+
+   " | "+winners.length+" profitable after depth.";
+
+ }catch(error){
+  $("status").textContent="Scanner error: "+error.message;
+ }finally{
+  busy=false;
+  $("scan").disabled=false;
+ }
+}
+
+$("scan").addEventListener("click",scan);
+scan();
+setInterval(scan,30000);
+</script>
+</body>
+</html>
